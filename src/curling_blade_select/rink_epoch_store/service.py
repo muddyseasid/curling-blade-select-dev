@@ -37,6 +37,13 @@ _SCHEMA_SQL = (
     "rink_sheet TEXT NOT NULL, blade_sku TEXT NOT NULL, pass_seq INTEGER NOT NULL, "
     "generation INTEGER NOT NULL, reason TEXT NOT NULL, withdrawn_ts INTEGER NOT NULL, "
     "UNIQUE(rink_sheet, blade_sku, pass_seq, generation))",
+    "CREATE TABLE IF NOT EXISTS batch_blade_inputs ("
+    "batch_key TEXT PRIMARY KEY, accepted_json TEXT NOT NULL, "
+    "top_k INTEGER NOT NULL, flood_cutoff_ts INTEGER)",
+    "CREATE TABLE IF NOT EXISTS batch_response_snapshots ("
+    "batch_key TEXT PRIMARY KEY, generation INTEGER NOT NULL, "
+    "idempotent_replay INTEGER NOT NULL, intake_json TEXT NOT NULL, "
+    "weights_digest TEXT NOT NULL, frost_gate_json TEXT NOT NULL)",
 )
 
 
@@ -44,6 +51,13 @@ def compute_payload_digest(payload: Any) -> str:
     """Compute canonical SHA-256 digest of a JSON-serializable batch payload."""
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
+
+
+def compute_encoded_payload_digest(encoded_payload: str | bytes) -> str:
+    """Compute SHA-256 over an already canonicalized (sorted, compact) JSON encoding."""
+    if isinstance(encoded_payload, str):
+        encoded_payload = encoded_payload.encode("utf-8")
+    return hashlib.sha256(encoded_payload).hexdigest()
 
 
 class RinkEpochStore:
@@ -151,8 +165,17 @@ class RinkEpochStore:
         fold_digest: str,
         candidate_count: int,
         top_k_choices: Sequence[RankedBladeChoice],
+        replay_artifacts: dict[str, Any] | None = None,
+        enforce_replay_fence: bool = False,
     ) -> CommitResult:
-        """Persist a ranked batch atomically with optimistic generation lock and idempotency."""
+        """Persist a ranked batch atomically with optimistic generation lock and idempotency.
+
+        When ``replay_artifacts`` is supplied, replay inputs and the slim response snapshot
+        are written inside the same ``BEGIN IMMEDIATE`` transaction, keeping the hot-path
+        transaction count unchanged. Idempotent replays are fence-exempt by default (they
+        are pure reads of a historical commit); pass ``enforce_replay_fence`` to also
+        require ``expected_generation`` to match the current generation on replay.
+        """
         if not batch_key.strip():
             raise ValueError("batch_key must be non-empty")
         with self._lock:
@@ -164,6 +187,16 @@ class RinkEpochStore:
                 if existing is not None and str(existing["status"]) == "committed":
                     if str(existing["payload_digest"]) != payload_digest:
                         raise BatchConflictError(f"Batch key {batch_key!r} payload conflict")
+                    if enforce_replay_fence:
+                        cur_gen_replay = int(
+                            self._conn.execute(
+                                "SELECT COALESCE(MAX(generation), 0) FROM rink_generations"
+                            ).fetchone()[0]
+                        )
+                        if expected_generation != cur_gen_replay:
+                            raise GenerationConflictError(
+                                f"Expected generation {expected_generation}, found {cur_gen_replay}"
+                            )
                     c_rec = self._row_to_commit(existing)
                     g_row = self._conn.execute(
                         "SELECT * FROM rink_generations WHERE generation = ?", (c_rec.generation,)
@@ -196,6 +229,31 @@ class RinkEpochStore:
                     self._conn.execute(
                         "INSERT INTO blade_rank_commits VALUES (?, ?, ?, ?, ?, ?, 'committed', ?)",
                         (batch_key, payload_digest, next_gen, candidate_count, top_json, fold_digest, now_ts),
+                    )
+                if replay_artifacts is not None:
+                    cutoff = replay_artifacts["flood_cutoff_ts"]
+                    self._conn.execute(
+                        "INSERT OR REPLACE INTO batch_blade_inputs "
+                        "(batch_key, accepted_json, top_k, flood_cutoff_ts) VALUES (?, ?, ?, ?)",
+                        (
+                            batch_key,
+                            replay_artifacts["accepted_json"],
+                            int(replay_artifacts["top_k"]),
+                            None if cutoff is None else int(cutoff),
+                        ),
+                    )
+                    self._conn.execute(
+                        "INSERT OR REPLACE INTO batch_response_snapshots "
+                        "(batch_key, generation, idempotent_replay, intake_json, weights_digest, frost_gate_json) "
+                        "VALUES (?, ?, ?, ?, ?, ?)",
+                        (
+                            batch_key,
+                            next_gen,
+                            0,
+                            json.dumps(replay_artifacts["intake"], sort_keys=True, separators=(",", ":")),
+                            str(replay_artifacts["weights_digest"]),
+                            json.dumps(replay_artifacts["frost_gate"], sort_keys=True, separators=(",", ":")),
+                        ),
                     )
                 self._conn.execute("COMMIT")
                 return CommitResult(
@@ -252,6 +310,122 @@ class RinkEpochStore:
                 ).fetchall()
             return tuple((str(r["rink_sheet"]), str(r["blade_sku"]), int(r["pass_seq"])) for r in rows)
 
+    def get_batch_inputs(self, batch_key: str) -> dict[str, Any] | None:
+        """Load persisted sanitized batch inputs used to replay a committed selection."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT accepted_json, top_k, flood_cutoff_ts FROM batch_blade_inputs WHERE batch_key = ?",
+                (batch_key,),
+            ).fetchone()
+        if row is None:
+            return None
+        accepted = json.loads(str(row["accepted_json"]))
+        return {
+            "accepted": tuple(accepted),
+            "top_k": int(row["top_k"]),
+            "flood_cutoff_ts": None if row["flood_cutoff_ts"] is None else int(row["flood_cutoff_ts"]),
+        }
+
+    def save_response_snapshot(
+        self,
+        batch_key: str,
+        generation: int,
+        idempotent_replay: bool,
+        response: dict[str, Any],
+    ) -> None:
+        """Persist first-issue response fields not already held by normalized ledger tables.
+
+        Top-K, fold digest, and weights live in ``blade_rank_commits`` /
+        ``rink_generations`` and are re-joined on replay, so no large blobs are
+        duplicated here.
+        """
+        slim = {
+            "intake": response["intake"],
+            "weights_digest": response["weights_digest"],
+            "frost_gate": response["frost_gate"],
+        }
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO batch_response_snapshots "
+                    "(batch_key, generation, idempotent_replay, intake_json, weights_digest, frost_gate_json) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    (
+                        batch_key,
+                        int(generation),
+                        1 if idempotent_replay else 0,
+                        json.dumps(slim["intake"], sort_keys=True, separators=(",", ":")),
+                        str(slim["weights_digest"]),
+                        json.dumps(slim["frost_gate"], sort_keys=True, separators=(",", ":")),
+                    ),
+                )
+                self._conn.execute("COMMIT")
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    def get_response_snapshot(self, batch_key: str) -> dict[str, Any] | None:
+        """Load the slim first-issue snapshot; full response is materialized by the pipeline."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT generation, idempotent_replay, intake_json, weights_digest, frost_gate_json "
+                "FROM batch_response_snapshots WHERE batch_key = ?",
+                (batch_key,),
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "generation": int(row["generation"]),
+            "idempotent_replay": bool(row["idempotent_replay"]),
+            "intake": json.loads(str(row["intake_json"])),
+            "weights_digest": str(row["weights_digest"]),
+            "frost_gate": json.loads(str(row["frost_gate_json"])),
+        }
+
+    def amend_committed_batch(
+        self,
+        batch_key: str,
+        weights: RankingWeights,
+        fold_digest: str,
+        candidate_count: int,
+        top_k_choices: Sequence[RankedBladeChoice],
+        generation: int,
+    ) -> CommitRecord:
+        """Amend an existing committed batch in place after blade withdrawal without advancing generations."""
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                existing = self._conn.execute(
+                    "SELECT * FROM blade_rank_commits WHERE batch_key = ?", (batch_key,)
+                ).fetchone()
+                if existing is None:
+                    raise KeyError(f"Committed batch {batch_key!r} not found")
+                now_ts = int(time.time())
+                w_dict = weights.to_dict()
+                w_json, w_digest = json.dumps(w_dict, sort_keys=True), compute_payload_digest(w_dict)
+                top_json = json.dumps([item.to_dict() for item in top_k_choices], sort_keys=True)
+                self._conn.execute(
+                    "UPDATE blade_rank_commits SET candidate_count=?, top_k_json=?, fold_digest=?, "
+                    "committed_ts=? WHERE batch_key=?",
+                    (candidate_count, top_json, fold_digest, now_ts, batch_key),
+                )
+                self._conn.execute(
+                    "UPDATE rink_generations SET weights_json=?, weights_digest=?, fold_digest=? "
+                    "WHERE generation=?",
+                    (w_json, w_digest, fold_digest, generation),
+                )
+                self._conn.execute("COMMIT")
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+        refreshed = self._row_to_commit(
+            self._conn.execute(
+                "SELECT * FROM blade_rank_commits WHERE batch_key = ?", (batch_key,)
+            ).fetchone()
+        )
+        return refreshed
+
     def rollback_to_generation(self, target_generation: int) -> RollbackReceipt:
         """Atomically revert ledger generations, commits, and withdrawals after target."""
         if target_generation < 0:
@@ -276,6 +450,17 @@ class RinkEpochStore:
                 rev_withdrawals = self._conn.execute(
                     "DELETE FROM withdrawn_blades WHERE generation > ?", (target_generation,)
                 ).rowcount
+                # Drop replay inputs/snapshots tied to reverted generations so a re-commit
+                # after rollback starts from a clean first-issue record.
+                self._conn.execute(
+                    "DELETE FROM batch_response_snapshots WHERE generation > ?",
+                    (target_generation,),
+                )
+                self._conn.execute(
+                    "DELETE FROM batch_blade_inputs WHERE batch_key IN ("
+                    "SELECT batch_key FROM blade_rank_commits WHERE generation > ?)",
+                    (target_generation,),
+                )
                 self._conn.execute("DELETE FROM rink_generations WHERE generation > ?", (target_generation,))
                 restored = RankingWeights.from_dict(json.loads(target_row["weights_json"]))
                 self._conn.execute("COMMIT")

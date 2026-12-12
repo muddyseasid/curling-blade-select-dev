@@ -24,6 +24,8 @@ The codebase is organized into seven physically isolated subpackages with a stri
 - **Anchor-Centered Scaling**: Computing sample-minimum anchors before accumulating shifted deltas preserves variance and z-score accuracy even when sensor baselines are shifted by `10^9`.
 - **Safe Sheet Weighting**: Subtracting the maximum sheet logit prior to exponentiation prevents overflow on extreme positive logits and avoids zero-sum division on extreme negative logits.
 - **Cross-Module Rollback Fencing**: Rolling back `rink_epoch_store` to an earlier grooming generation atomically restores weights and generation fences across `pebble_drag_norm`, `sheet_shard_fold`, `curl_rank_step`, and `frost_drift_gate`, wiping any staged gradients or post-target drift records.
+- **Never-Received Withdrawal Equivalence**: Tombstones are removed at the intake boundary before normalization is fitted, and a late withdrawal replays the affected batch chain through the same selection entry as first issue. The re-derived normalization profile, fixed-point fold, frost quarantine/softmax weights, Top-K board, and gradient weights therefore equal a run that never received the withdrawn blades. The recompute scope is the dependency closure of the batches containing the tombstone; unrelated batches and the generation parent chain are preserved.
+- **Bounded Replay Footprint**: Replay inputs and a slim response snapshot are persisted in the same WAL transaction as the rank commit, with the accepted blade list serialized once. Top-K and weight blobs stay normalized in the ledger tables and are re-joined on replay, keeping full-load latency and `tracemalloc` peak memory at baseline parity.
 
 ## 4. Phase-2 Extension Hooks
 
