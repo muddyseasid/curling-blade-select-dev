@@ -1,0 +1,10 @@
+services:
+  app:
+    build: .
+    ports:
+      - "18593:8000"
+    environment:
+      PYTHONPATH: /app/src
+      PYTHONUNBUFFERED: "1"
+      CURLING_BLADE_DB: /tmp/curling_blade_select.db
+    restart: unless-stopped

@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.git/
+.gitignore
+*.db
+*.db-wal
+*.db-shm
+.DS_Store
